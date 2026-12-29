@@ -1,0 +1,36 @@
+{
+    // ===== CMake Tools（一键构建/清理，状态栏 + F7）=====
+    "cmake.cmakePath": "D:/CMake/bin/cmake.exe",
+    "cmake.generator": "Ninja",
+    "cmake.buildDirectory": "${workspaceFolder}/build",
+    "cmake.configureOnOpen": true,
+    "cmake.buildArgs": ["-j", "8"],
+    "cmake.configureArgs": [
+        "-DCMAKE_MAKE_PROGRAM=C:/Users/Administrator/AppData/Local/Microsoft/WinGet/Links/ninja.exe"
+    ],
+
+    // ===== C/C++ IntelliSense（补全/跳转由 cmake-tools 根据编译命令自动生成）=====
+    "C_Cpp.default.configurationProvider": "ms-vscode.cmake-tools",
+
+    // ===== Cortex-Debug（F5 调试）=====
+    "cortex-debug.armToolchainPath": "C:/Tools/armgcc/bin",
+    "cortex-debug.svdLoadPath": "${workspaceFolder}/.vscode/svd",
+
+    // ===== 文件关联（汇编/链接脚本高亮）=====
+    "files.associations": {
+        "*.s": "arm",
+        "*.ld": "linker-script"
+    },
+    "files.watcherExclude": {
+        "**/build/**": true
+    },
+    "search.exclude": {
+        "**/build/**": true
+    },
+
+    // ===== 集成终端环境（VS Code 未重启时也能找到工具）=====
+    "terminal.integrated.env.windows": {
+        "PATH": "C:/Tools/armgcc/bin;D:/ARM_GCC/13.3 rel1/bin;D:/CMake/bin;C:/Tools/openocd/bin;C:/Users/Administrator/AppData/Local/Microsoft/WinGet/Links;D:/CMSIS-Toolbox/bin;${env:PATH}"
+    },
+    "cortex-debug.variableUseNaturalFormat": true
+}

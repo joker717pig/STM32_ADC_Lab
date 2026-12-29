@@ -1,0 +1,9 @@
+[
+    {
+        "name": "ARM GCC 13.3 rel1 (arm-none-eabi)",
+        "toolchainFile": "${workspaceFolder}/cmake/gcc-arm-none-eabi.cmake",
+        "environmentVariables": {
+            "ARM_TOOLCHAIN_DIR": "C:/Tools/armgcc/bin"
+        }
+    }
+]
