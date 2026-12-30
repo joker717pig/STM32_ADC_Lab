@@ -20,10 +20,8 @@
 #include "main.h"
 #include "adc.h"
 #include "gpio.h"
-#include "stm32f1xx_hal.h"
 #include "stm32f1xx_hal_adc.h"
 #include "stm32f1xx_hal_adc_ex.h"
-#include "stm32f1xx_hal_def.h"
 #include <stdint.h>
 
 /* Private includes ----------------------------------------------------------*/
@@ -35,7 +33,7 @@
 /* USER CODE BEGIN PTD */
 #define ADC_FILTER_SIZE   4U
 typedef struct {
-  uint32_t buffer[4]; /* 历史采样 */
+  uint32_t buffer[ADC_FILTER_SIZE]; /* 历史采样 */
   uint32_t sum;       /* 历史累加值 */
   uint32_t index;     /* 下一次写入位置 */
   uint32_t count;     /* 有效数据数量 */
@@ -65,6 +63,11 @@ volatile uint32_t adc_avg_count = 0U;
 volatile uint32_t adc_samples[ADC_SAMPLE_COUNT];
 volatile uint8_t adc_valid = 0U;
 
+static volatile uint32_t AdcRaw = 0U;
+static volatile uint32_t AdcInterruptCount = 0U;
+static volatile uint32_t AdcProcessCount = 0U;
+static volatile uint32_t AdcErrorCount = 0U;
+static volatile uint8_t AdcDataReady = 0U;
 static ADC_Filter_t adc_filter = {0};
 volatile uint32_t adc_filtered = 0U;
 
@@ -97,7 +100,7 @@ static HAL_StatusTypeDef ADC_ReadOnce(uint32_t* value)
   }
   /* 等待转换完成 */
   status = HAL_ADC_PollForConversion(&hadc1, 10U);
-  if (status != HAL_OK) {
+  if (status == HAL_OK) {
     raw = HAL_ADC_GetValue(&hadc1);
   }
   /* 无论转换是否成功，都尝试停止已启动的ADC */
@@ -127,14 +130,14 @@ static uint32_t ADC_FilterUpdate(ADC_Filter_t* filter, uint32_t input)
   /* 将新数据加入累加值 */
   filter->sum += input;
   /* 更新数组索引 */
-  filter->index++;
+  ++filter->index;
   /* 判断索引是否需要回绕 */
-  if (filter->count < ADC_FILTER_SIZE) {
+  if (filter->index >= ADC_FILTER_SIZE) {
     filter->index = 0U;
   }
   /* 更新有效数据数量，不能超过窗口大小 */
   if (filter->count < ADC_FILTER_SIZE) {
-    filter->count++;
+    ++filter->count;
   }
   /* 返回当前有效数据的平均值 */
   return (filter->sum / filter->count);
@@ -173,10 +176,16 @@ int main(void)
   MX_ADC1_Init();
   /* USER CODE BEGIN 2 */
 
+  /* ADC上电校准 */
   if (HAL_ADCEx_Calibration_Start(&hadc1) != HAL_OK) {
-    Error_Handler();
+      Error_Handler();
   }
-
+  
+  /* 启动首次ADC中断采样 */
+  if (HAL_ADC_Start_IT(&hadc1) != HAL_OK) {
+      ++AdcErrorCount;
+      Error_Handler();
+  }
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -186,16 +195,15 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    uint32_t sample = 0U; 
-    if (ADC_ReadOnce(&sample) == HAL_OK){
-        adc_raw = sample;
-        adc_filtered = ADC_FilterUpdate( &adc_filter,sample );
-        adc_count++;
-    } else {
-        adc_error_count++;
-    }
-    HAL_Delay(100U);
+    if (AdcDataReady != 0U) {
+      AdcDataReady = 0U;
+      ++AdcProcessCount;
+      if (HAL_ADC_Stop_IT(&hadc1) != HAL_OK) {
+        ++AdcErrorCount;
+        Error_Handler();
       }
+    }
+  }
   /* USER CODE END 3 */
 }
 
@@ -246,7 +254,22 @@ void SystemClock_Config(void)
 }
 
 /* USER CODE BEGIN 4 */
-
+/**
+ * @brief ADC规则通道转换完成回调函数
+ * @param[in] hadc ADC句柄
+ * @return 无
+ */
+ void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef* hadc)
+ {
+  if (hadc->Instance == ADC1) {
+    /* 读取ADC转换结果 */
+    AdcRaw = HAL_ADC_GetValue(hadc);
+    /* 转换完成次数自增 */
+    AdcInterruptCount++;
+    /* 设置数据就绪标志 */
+    AdcDataReady = 1U;
+  }
+ }
 /* USER CODE END 4 */
 
 /**
