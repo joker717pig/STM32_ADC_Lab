@@ -20,8 +20,10 @@
 #include "main.h"
 #include "adc.h"
 #include "gpio.h"
+#include "stm32f1xx_hal.h"
 #include "stm32f1xx_hal_adc.h"
 #include "stm32f1xx_hal_adc_ex.h"
+#include "stm32f1xx_hal_def.h"
 #include <stdint.h>
 
 /* Private includes ----------------------------------------------------------*/
@@ -43,6 +45,8 @@ typedef struct {
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 #define ADC_SAMPLE_COUNT  16U
+#define ADC_SAMPLE_INTERVAL_MS    500U
+#define AUX_TASK_INTERVAL_MS      20U
 
 /* USER CODE END PD */
 
@@ -63,6 +67,8 @@ volatile uint32_t adc_avg_count = 0U;
 volatile uint32_t adc_samples[ADC_SAMPLE_COUNT];
 volatile uint8_t adc_valid = 0U;
 
+static volatile uint32_t AdcStartCount = 0U;
+static volatile uint32_t AuxTaskCount  = 0U;
 static volatile uint32_t AdcRaw = 0U;
 static volatile uint32_t AdcInterruptCount = 0U;
 static volatile uint32_t AdcProcessCount = 0U;
@@ -152,7 +158,10 @@ int main(void)
 {
 
   /* USER CODE BEGIN 1 */
-
+   uint32_t current_tick = 0U;
+   uint32_t adc_last_tick = 0U;
+   uint32_t aux_last_tick = 0U;
+   uint8_t adc_busy = 0U;
   /* USER CODE END 1 */
 
   /* MCU Configuration--------------------------------------------------------*/
@@ -175,17 +184,15 @@ int main(void)
   MX_GPIO_Init();
   MX_ADC1_Init();
   /* USER CODE BEGIN 2 */
-
   /* ADC上电校准 */
   if (HAL_ADCEx_Calibration_Start(&hadc1) != HAL_OK) {
-      Error_Handler();
-  }
-  
-  /* 启动首次ADC中断采样 */
-  if (HAL_ADC_Start_IT(&hadc1) != HAL_OK) {
       ++AdcErrorCount;
       Error_Handler();
-  }
+  } 
+  /* 初始化任务时间 */
+  current_tick = HAL_GetTick();
+  adc_last_tick = current_tick;
+  aux_last_tick = current_tick;
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -195,13 +202,56 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    /* USER CODE BEGIN 3 */
+    
+    /* 获取当前系统时间 */
+    current_tick = HAL_GetTick();
+    
+    /* 处理ADC转换完成事件 */
     if (AdcDataReady != 0U) {
-      AdcDataReady = 0U;
-      ++AdcProcessCount;
-      if (HAL_ADC_Stop_IT(&hadc1) != HAL_OK) {
-        ++AdcErrorCount;
-        Error_Handler();
-      }
+        /* 清除数据就绪标志 */
+        AdcDataReady = 0U;
+    
+        /* 更新采样处理次数 */
+        ++AdcProcessCount;
+    
+        /* 滑动平均滤波 */
+        adc_filtered = ADC_FilterUpdate(&adc_filter, AdcRaw);
+    
+        /* 停止ADC中断转换 */
+        if (HAL_ADC_Stop_IT(&hadc1) != HAL_OK) {
+            ++AdcErrorCount;
+            Error_Handler();
+        }
+    
+        /* 恢复ADC空闲状态 */
+        adc_busy = 0U;
+    }
+    
+    /* ADC周期采样任务 */
+    if ((current_tick - adc_last_tick) >= ADC_SAMPLE_INTERVAL_MS) {
+        adc_last_tick = current_tick;
+    
+        if (adc_busy == 0U) {
+            /* 设置ADC忙碌状态 */
+            adc_busy = 1U;
+    
+            /* 启动ADC中断转换 */
+            if (HAL_ADC_Start_IT(&hadc1) == HAL_OK) {
+                ++AdcStartCount;
+            } else {
+                /* 启动失败，恢复空闲状态 */
+                ++AdcErrorCount;
+                adc_busy = 0U;
+            }
+        }
+    }
+    
+    /* 独立执行辅助周期任务 */
+    if ((current_tick - aux_last_tick) >= AUX_TASK_INTERVAL_MS) {
+        aux_last_tick = current_tick;
+    
+        ++AuxTaskCount;
     }
   }
   /* USER CODE END 3 */
