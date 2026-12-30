@@ -2,7 +2,7 @@
 /**
   ******************************************************************************
   * @file           : main.c
-  * @brief          : Main program body
+  * @brief          : ADC1 interrupt sampling, moving average and timeout recovery
   ******************************************************************************
   * @attention
   *
@@ -20,34 +20,35 @@
 #include "main.h"
 #include "adc.h"
 #include "gpio.h"
-#include "stm32f1xx_hal.h"
-#include "stm32f1xx_hal_adc.h"
-#include "stm32f1xx_hal_adc_ex.h"
-#include "stm32f1xx_hal_def.h"
-#include <stdint.h>
-
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include "stm32f1xx_hal_adc_ex.h"
+#include <stdint.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
-#define ADC_FILTER_SIZE   4U
+#define ADC_FILTER_SIZE    4U
+
 typedef struct {
-  uint32_t buffer[ADC_FILTER_SIZE]; /* 历史采样 */
-  uint32_t sum;       /* 历史累加值 */
-  uint32_t index;     /* 下一次写入位置 */
-  uint32_t count;     /* 有效数据数量 */
-} ADC_Filter_t;
+    uint32_t buffer[ADC_FILTER_SIZE];  /* 只保存已收到通知的样本 */
+    uint32_t sum;
+    uint32_t index;                    /* 下一次写入位置 */
+    uint32_t count;                    /* 窗口未填满时的实际样本数 */
+} AdcFilter_t;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define ADC_SAMPLE_COUNT  16U
-#define ADC_SAMPLE_INTERVAL_MS    500U
-#define AUX_TASK_INTERVAL_MS      20U
+#define ADC_SAMPLE_INTERVAL_MS     100U
+#define AUX_TASK_INTERVAL_MS       20U
+#define ADC_TIMEOUT_MS             5U
 
+/* 0U 正常运行，1U 仅丢弃第 5 次回调的就绪通知。修改后重新编译。 */
+#ifndef ADC_FAULT_INJECT_ENABLE
+#define ADC_FAULT_INJECT_ENABLE    0U
+#endif
+#define ADC_FAULT_INJECT_INDEX     5U
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -59,30 +60,31 @@ typedef struct {
 
 /* USER CODE BEGIN PV */
 
-volatile uint32_t adc_raw = 0u;
-volatile uint32_t adc_count = 0u;
-volatile uint32_t adc_error_count = 0u;
-volatile uint32_t adc_avg = 0U;
-volatile uint32_t adc_avg_count = 0U;
-volatile uint32_t adc_samples[ADC_SAMPLE_COUNT];
-volatile uint8_t adc_valid = 0U;
+/* 主循环独占滤波器和调度时间。 */
+static AdcFilter_t AdcFilter = {0};
+static uint32_t AdcLastTick = 0U;
+static uint32_t AdcStartTick = 0U;
+static uint32_t AuxLastTick = 0U;
 
-static volatile uint32_t AdcStartCount = 0U;
-static volatile uint32_t AuxTaskCount  = 0U;
+/* 原始值由中断更新，滤波值只在主循环接收有效样本后更新。 */
+static volatile uint32_t AdcFiltered = 0U;
+static volatile uint8_t AdcBusy = 0U;
 static volatile uint32_t AdcRaw = 0U;
+static volatile uint32_t AdcStartCount = 0U;
 static volatile uint32_t AdcInterruptCount = 0U;
 static volatile uint32_t AdcProcessCount = 0U;
-static volatile uint32_t AdcErrorCount = 0U;
-static volatile uint8_t AdcDataReady = 0U;
-static ADC_Filter_t adc_filter = {0};
-volatile uint32_t adc_filtered = 0U;
+static volatile uint32_t AuxTaskCount = 0U;
 
-static const uint32_t test_data[] =
-{
-    0U, 0U, 0U, 0U,
-    4000U, 4000U, 4000U, 4000U
-};
-volatile uint32_t test_index = 0U;
+/* ADC异常统计 */
+static volatile uint32_t AdcErrorCount = 0U;
+static volatile uint32_t AdcTimeoutCount = 0U;
+static volatile uint32_t AdcStartErrorCount = 0U;
+static volatile uint32_t AdcStopErrorCount = 0U;
+static volatile uint32_t AdcRecoveryCount = 0U;
+
+/* ADC运行状态 */
+static volatile uint8_t AdcDataReady = 0U;
+static volatile uint8_t AdcFault = 0U;
 
 /* USER CODE END PV */
 
@@ -94,59 +96,109 @@ void SystemClock_Config(void);
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-static HAL_StatusTypeDef ADC_ReadOnce(uint32_t* value)
+/**
+ * @brief 将一个有效样本加入四点滑动窗口
+ * @param[in] input ADC 原始值
+ * @return 当前窗口的整数平均值
+ */
+static uint32_t adc_filter_update(uint32_t input)
 {
-  HAL_StatusTypeDef status;
-  HAL_StatusTypeDef stop_status;
-  uint32_t raw = 0U;
-  /* 启动ADC */
-  status = HAL_ADC_Start(&hadc1);
-  if (status != HAL_OK) {
-    return status;
-  }
-  /* 等待转换完成 */
-  status = HAL_ADC_PollForConversion(&hadc1, 10U);
-  if (status == HAL_OK) {
-    raw = HAL_ADC_GetValue(&hadc1);
-  }
-  /* 无论转换是否成功，都尝试停止已启动的ADC */
-  stop_status = HAL_ADC_Stop(&hadc1);
-  if (status != HAL_OK) {
-    return status;
-  }
-  if (stop_status != HAL_OK) {
-    return stop_status;
-  }
-  *value = raw;
-  return HAL_OK;
+    AdcFilter.sum -= AdcFilter.buffer[AdcFilter.index];
+    AdcFilter.buffer[AdcFilter.index] = input;
+    AdcFilter.sum += input;
+
+    ++AdcFilter.index;
+    if (AdcFilter.index >= ADC_FILTER_SIZE) {
+        AdcFilter.index = 0U;
+    }
+    if (AdcFilter.count < ADC_FILTER_SIZE) {
+        ++AdcFilter.count;
+    }
+
+    return AdcFilter.sum / AdcFilter.count;
 }
 
 /**
- * @brief  更新滑动平均滤波器
- * @param  filter 滤波器结构体指针，必须有效
- * @param  input  新采样数据
- * @return 滤波后的平均值
+ * @brief 处理就绪或超时事件，每次启动最多结算一次
+ * @param[in] now 当前毫秒计数
+ * @return 无
  */
-static uint32_t ADC_FilterUpdate(ADC_Filter_t* filter, uint32_t input)
+static void adc_check_completion(uint32_t now)
 {
-  /* 从累加值中减去即将被覆盖的旧数据 */
-  filter->sum -= filter->buffer[filter->index];
-  /* 将新数据写入当前数组位置 */
-  filter->buffer[filter->index] = input;
-  /* 将新数据加入累加值 */
-  filter->sum += input;
-  /* 更新数组索引 */
-  ++filter->index;
-  /* 判断索引是否需要回绕 */
-  if (filter->index >= ADC_FILTER_SIZE) {
-    filter->index = 0U;
-  }
-  /* 更新有效数据数量，不能超过窗口大小 */
-  if (filter->count < ADC_FILTER_SIZE) {
-    ++filter->count;
-  }
-  /* 返回当前有效数据的平均值 */
-  return (filter->sum / filter->count);
+    HAL_StatusTypeDef stop_status = HAL_ERROR;
+
+    if ((AdcBusy == 0U) || (AdcFault != 0U)) {
+        return;
+    }
+    if ((AdcDataReady == 0U) && ((now - AdcStartTick) < ADC_TIMEOUT_MS)) {
+        return;
+    }
+
+    /* 先停止单次转换，再检查通知，保留停止过程中已经到达的结果。 */
+    stop_status = HAL_ADC_Stop_IT(&hadc1);
+    AdcBusy = 0U;
+
+    if (AdcDataReady != 0U) {
+        AdcDataReady = 0U;
+        AdcFiltered = adc_filter_update(AdcRaw);
+        ++AdcProcessCount;
+    } else {
+        ++AdcTimeoutCount;
+        ++AdcErrorCount;
+        if (stop_status == HAL_OK) {
+            /* 本次样本丢弃，等待下一个采样周期。 */
+            ++AdcRecoveryCount;
+        }
+    }
+
+    if (stop_status != HAL_OK) {
+        /* 外设状态不确定，锁定 ADC 至复位，辅助任务继续运行。 */
+        ++AdcStopErrorCount;
+        ++AdcErrorCount;
+        AdcFault = 1U;
+    }
+}
+
+/**
+ * @brief 每个周期最多启动一次 ADC1 中断转换
+ * @param[in] now 当前毫秒计数
+ * @return 无
+ */
+static void adc_start_if_due(uint32_t now)
+{
+    if ((AdcFault != 0U) || ((now - AdcLastTick) < ADC_SAMPLE_INTERVAL_MS)) {
+        return;
+    }
+
+    AdcLastTick = now;
+    if (AdcBusy != 0U) {
+        return;
+    }
+
+    /* 启动函数返回前就可能进入中断，先准备好共享状态。 */
+    AdcDataReady = 0U;
+    AdcStartTick = now;
+    AdcBusy = 1U;
+    if (HAL_ADC_Start_IT(&hadc1) == HAL_OK) {
+        ++AdcStartCount;
+    } else {
+        AdcBusy = 0U;
+        ++AdcStartErrorCount;
+        ++AdcErrorCount;
+    }
+}
+
+/**
+ * @brief 独立运行辅助任务，用于检查 ADC 故障是否影响调度
+ * @param[in] now 当前毫秒计数
+ * @return 无
+ */
+static void auxiliary_task(uint32_t now)
+{
+    if ((now - AuxLastTick) >= AUX_TASK_INTERVAL_MS) {
+        AuxLastTick = now;
+        ++AuxTaskCount;
+    }
 }
 /* USER CODE END 0 */
 
@@ -157,103 +209,53 @@ static uint32_t ADC_FilterUpdate(ADC_Filter_t* filter, uint32_t input)
 int main(void)
 {
 
-  /* USER CODE BEGIN 1 */
-   uint32_t current_tick = 0U;
-   uint32_t adc_last_tick = 0U;
-   uint32_t aux_last_tick = 0U;
-   uint8_t adc_busy = 0U;
-  /* USER CODE END 1 */
+    /* USER CODE BEGIN 1 */
+    uint32_t current_tick = 0U;
+    /* USER CODE END 1 */
 
-  /* MCU Configuration--------------------------------------------------------*/
+    /* MCU Configuration--------------------------------------------------------*/
 
-  /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
-  HAL_Init();
+    /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
+    HAL_Init();
 
-  /* USER CODE BEGIN Init */
+    /* USER CODE BEGIN Init */
 
-  /* USER CODE END Init */
+    /* USER CODE END Init */
 
-  /* Configure the system clock */
-  SystemClock_Config();
+    /* Configure the system clock */
+    SystemClock_Config();
 
-  /* USER CODE BEGIN SysInit */
+    /* USER CODE BEGIN SysInit */
 
-  /* USER CODE END SysInit */
+    /* USER CODE END SysInit */
 
-  /* Initialize all configured peripherals */
-  MX_GPIO_Init();
-  MX_ADC1_Init();
-  /* USER CODE BEGIN 2 */
-  /* ADC上电校准 */
-  if (HAL_ADCEx_Calibration_Start(&hadc1) != HAL_OK) {
-      ++AdcErrorCount;
-      Error_Handler();
-  } 
-  /* 初始化任务时间 */
-  current_tick = HAL_GetTick();
-  adc_last_tick = current_tick;
-  aux_last_tick = current_tick;
-  /* USER CODE END 2 */
+    /* Initialize all configured peripherals */
+    MX_GPIO_Init();
+    MX_ADC1_Init();
+    /* USER CODE BEGIN 2 */
+    /* 启动前只校准一次。 */
+    if (HAL_ADCEx_Calibration_Start(&hadc1) != HAL_OK) {
+        ++AdcErrorCount;
+        Error_Handler();
+    }
 
-  /* Infinite loop */
-  /* USER CODE BEGIN WHILE */
-  while (1)
-  {
+    current_tick = HAL_GetTick();
+    AdcLastTick = current_tick;
+    AuxLastTick = current_tick;
+    /* USER CODE END 2 */
+
+    /* Infinite loop */
+    /* USER CODE BEGIN WHILE */
+    while (1) {
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-
-    /* 获取当前系统时间 */
-    current_tick = HAL_GetTick();
-    
-    /* 处理ADC转换完成事件 */
-    if (AdcDataReady != 0U) {
-        /* 清除数据就绪标志 */
-        AdcDataReady = 0U;
-    
-        /* 更新采样处理次数 */
-        ++AdcProcessCount;
-    
-        /* 滑动平均滤波 */
-        adc_filtered = ADC_FilterUpdate(&adc_filter, AdcRaw);
-    
-        /* 停止ADC中断转换 */
-        if (HAL_ADC_Stop_IT(&hadc1) != HAL_OK) {
-            ++AdcErrorCount;
-            Error_Handler();
-        }
-    
-        /* 恢复ADC空闲状态 */
-        adc_busy = 0U;
+        current_tick = HAL_GetTick();
+        adc_check_completion(current_tick);
+        adc_start_if_due(current_tick);
+        auxiliary_task(current_tick);
     }
-    
-    /* ADC周期采样任务 */
-    if ((current_tick - adc_last_tick) >= ADC_SAMPLE_INTERVAL_MS) {
-        adc_last_tick = current_tick;
-    
-        if (adc_busy == 0U) {
-            /* 设置ADC忙碌状态 */
-            adc_busy = 1U;
-    
-            /* 启动ADC中断转换 */
-            if (HAL_ADC_Start_IT(&hadc1) == HAL_OK) {
-                ++AdcStartCount;
-            } else {
-                /* 启动失败，恢复空闲状态 */
-                ++AdcErrorCount;
-                adc_busy = 0U;
-            }
-        }
-    }
-    
-    /* 独立执行辅助周期任务 */
-    if ((current_tick - aux_last_tick) >= AUX_TASK_INTERVAL_MS) {
-        aux_last_tick = current_tick;
-    
-        ++AuxTaskCount;
-    }
-  }
-  /* USER CODE END 3 */
+    /* USER CODE END 3 */
 }
 
 /**
@@ -308,17 +310,26 @@ void SystemClock_Config(void)
  * @param[in] hadc ADC句柄
  * @return 无
  */
- void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef* hadc)
- {
-  if (hadc->Instance == ADC1) {
-    /* 读取ADC转换结果 */
-    AdcRaw = HAL_ADC_GetValue(hadc);
-    /* 转换完成次数自增 */
-    AdcInterruptCount++;
-    /* 设置数据就绪标志 */
-    AdcDataReady = 1U;
-  }
- }
+void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef* hadc)
+{
+    if ((hadc->Instance == ADC1) && (AdcBusy != 0U)) {
+        /* 读取ADC转换结果 */
+        AdcRaw = HAL_ADC_GetValue(hadc);
+
+        /* 记录实际进入回调的次数 */
+        ++AdcInterruptCount;
+
+#if ADC_FAULT_INJECT_ENABLE
+        /* 模拟指定次数的完成通知丢失 */
+        if (AdcInterruptCount == ADC_FAULT_INJECT_INDEX) {
+            return;
+        }
+#endif
+
+        /* 通知主循环处理采样数据 */
+        AdcDataReady = 1U;
+    }
+}
 /* USER CODE END 4 */
 
 /**
@@ -330,8 +341,7 @@ void Error_Handler(void)
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
   __disable_irq();
-  while (1)
-  {
+  while (1) {
   }
   /* USER CODE END Error_Handler_Debug */
 }
@@ -346,8 +356,8 @@ void Error_Handler(void)
 void assert_failed(uint8_t *file, uint32_t line)
 {
   /* USER CODE BEGIN 6 */
-  /* User can add his own implementation to report the file name and line number,
-     ex: printf("Wrong parameters value: file %s on line %d\r\n", file, line) */
+    (void)file;
+    (void)line;
   /* USER CODE END 6 */
 }
 #endif /* USE_FULL_ASSERT */
