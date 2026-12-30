@@ -202,8 +202,7 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    /* USER CODE BEGIN 3 */
-    
+
     /* 获取当前系统时间 */
     current_tick = HAL_GetTick();
     
